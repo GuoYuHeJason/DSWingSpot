@@ -25,6 +25,16 @@ def clean_path(text: str) -> str:
     return os.path.normpath(os.path.expanduser(text))
 
 
+def page_header(title: str) -> QtWidgets.QWidget:
+    widget = QtWidgets.QWidget()
+    layout = QtWidgets.QVBoxLayout(widget)
+    layout.setContentsMargins(0, 0, 0, 6)
+    title_label = QtWidgets.QLabel(title)
+    title_label.setObjectName("pageTitle")
+    layout.addWidget(title_label)
+    return widget
+
+
 class Card(QtWidgets.QFrame):
     """White panel with a title, optional description and a body layout."""
 

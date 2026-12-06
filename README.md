@@ -33,6 +33,7 @@
       </ul>
     </li>
     <li><a href="#usage">Usage</a></li>
+    <li><a href="#training-a-custom-shape-predictor">Training a Custom Shape Predictor</a></li>
     <li><a href="#testing--ci">Testing & CI</a></li>
     <li>
       <a href="#inputs">Inputs</a>
@@ -125,7 +126,7 @@ DSwingSpot is a desktop application that estimates the area of wings and wing sp
    ```
    or run the executable DSwingSpot.exe if you downloaded a binary release.
 
-2. The window guides you through four steps (listed in the sidebar):
+2. The window guides you through five pages (listed in the sidebar):
 
    1. **Images & models**: choose (or drag in) the folder with your wing images. The results folder defaults to `DSwingSpot_results` inside it.
       Choose the model files individually, or click **Load from folder…** and pick the extracted `assets` folder.
@@ -135,6 +136,122 @@ DSwingSpot is a desktop application that estimates the area of wings and wing sp
    3. **Run detection**: check the summary and click **Start detection**. Progress for each stage and a log are shown, and a run can be cancelled.
    4. **Results**: review the measurements per image and click a row to see the detected outlines (wing in blue, spot in red).
       Images that could not be measured are listed with the reason.
+   5. **Train model**: prepare images for annotation, then train and manage your own shape predictor (see [Training a Custom Shape Predictor](#training-a-custom-shape-predictor)).
+
+<!-- TRAINING -->
+## Training a Custom Shape Predictor
+
+The bundled `.dat` model was trained on *Drosophila suzukii* wings. If your species, camera or lighting differs, you can train your own landmark model from a handful of annotated images without leaving the application.
+
+> **Train on the preprocessed images, not the raw photos.**
+> During detection, every image is resized with the scale bar and its background is removed *before* the shape predictor runs. A model trained on raw photos learns the wrong appearance and places landmarks in the wrong place. The export in step 1 produces exactly the images the predictor sees at prediction time.
+
+### 1. Prepare the images in the GUI
+
+1. On **Images & models**, fill in the **Scale bar template** and the **Background removal model**. On **Parameters**, set `bar_length` and `target_scale` to the values you use for detection. The export uses the same settings, so the annotated images match the prediction images.
+2. Open **Train model** in the sidebar (or **Tools → Train shape predictor…**).
+3. In the **Prepare images for annotation** card, click **Prepare images…**, choose the folder containing the raw images, then choose where to save the export.
+
+The GUI creates an `annotation_dataset` folder containing:
+
+| Item | Description |
+|------|-------------|
+| `images/` | Every image resized and background-removed exactly as during detection. **Annotate these images.** |
+| `annotation_template.xml` | A dlib dataset with one box per exported image and no landmarks yet. |
+| `preprocess_settings.json` | The source folder and a list of images that were skipped and why. |
+
+Images are skipped when no wing contour can be found; check the scale bar template and the background removal model, or exclude that image. Re-exporting into an existing `annotation_dataset` overwrites images and masks with the same names, but never replaces an XML template that already contains landmarks — a timestamped `annotation_template_<date>.xml` is written instead.
+
+### 2. Annotate the images
+
+Open `annotation_template.xml` in a dlib-compatible annotation tool such as [imglab](https://github.com/davisking/dlib/tree/master/tools/imglab) (or write the XML yourself, see the template below) and add landmarks inside each box.
+
+The trainer enforces these rules:
+
+- Exactly **one `<box>`** per image, drawn around the whole wing.
+- Every image must have the **same number of parts**.
+- Parts must be named `0`, `1`, `2`, … with **no gaps or duplicates**.
+- At least **two parts** per image.
+
+**10–20 annotated images is a good starting point.** More images — and variation in wing orientation and size — make the model more reliable.
+
+### 3. Example XML structure
+
+A complete dataset with two images and two landmarks looks like this:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<dataset>
+  <name>wing_landmarks</name>
+  <comment>Landmarks on resized, background-removed images</comment>
+  <images>
+    <image file="C:/data/annotation_dataset/images/wing_001.png">
+      <box top="40" left="30" width="420" height="300">
+        <part name="0" x="120" y="90"/>
+        <part name="1" x="300" y="100"/>
+      </box>
+    </image>
+    <image file="C:/data/annotation_dataset/images/wing_002.png">
+      <box top="35" left="28" width="430" height="310">
+        <part name="0" x="118" y="95"/>
+        <part name="1" x="305" y="105"/>
+      </box>
+    </image>
+  </images>
+</dataset>
+```
+
+Notes:
+
+- Add one `<image>` element per annotated image, and repeat the same part names on every image.
+- `file` may be an absolute path or a path relative to the XML file (or to the image folder you choose in step 4).
+- `box` is `top`, `left`, `width`, `height` in pixels. `part` coordinates are absolute pixels in the same image.
+- If you need more landmarks, keep numbering them `2`, `3`, … and use the same count on every image.
+
+### 4. Train in the GUI
+
+On the **Train model** page:
+
+1. **Dataset**: choose the annotated `.xml` file. If the XML stores relative image paths, also choose the folder that contains the annotated images. Click **Check dataset**; each problem is listed with the file it belongs to. Images with errors are skipped, and you can train on the remaining images after confirming.
+2. **Train / test split**: `0.80` is a good default. The remaining images are only used to report an error estimate.
+3. **Training options**: the defaults follow dlib's recommendations and work well for small datasets. The advanced group exposes dlib's trainer settings.
+4. **Output**: choose a model name and folder. The default folder is `trained_models` next to the application. Existing models are never replaced silently: replacing a file requires confirmation, and all other models stay on disk.
+5. Click **Start training**. Progress, a log and the final training/test error are shown. Training runs in a separate process, so the window stays responsive and **Cancel** stops it.
+
+Training writes:
+
+| File | Description |
+|------|-------------|
+| `<name>.dat` | The new shape predictor. The bundled default model is not modified. |
+| `<name>.json` | Metadata: landmark count, split, options, training/test error and dlib version. |
+| `training_settings.json` | The same information plus every dataset issue that was found. |
+| `training_split/train.xml`, `test.xml` | The exact data used for training and evaluation. |
+
+### 5. Switch between models
+
+Open **Images & models** and choose a model from the dropdown in the **Models & calibration** card header, or set the **Shape predictor** field directly. The bundled `.dat` and every newly trained model stay available; switching never deletes or replaces another model.
+
+A new model can have a different number of landmarks. Set `landmark1` and `landmark2` on the **Parameters** page to the part indices that cut the wing at the hinge. If you switch to a model with fewer landmarks than those indices, the GUI warns you and offers to open the Parameters page.
+
+### Training problems and fixes
+
+If training fails, a dialog shows a short summary and the full dlib output under **Show Details**.
+
+| Message | Meaning / fix |
+|---------|---------------|
+| `Image file not found` | The XML points at a file that does not exist. Choose the correct image folder or re-export the dataset. |
+| `No <box> element ...` | Draw exactly one box around the whole wing on that image. |
+| `N landmarks found but M are expected` | Every image must have the same number of parts. |
+| `Landmark parts must be named 0, 1, 2, ...` | Rename the parts so they start at `0` and have no gaps or duplicates. |
+| `Only one landmark part was found` | Add at least a second landmark (part `1`). |
+| `No numbered landmarks were found` | The XML has no parts (or parts without numeric names). Annotate the images first. |
+| `has no x/y coordinate` | A `<part>` is missing `x` or `y`. Every landmark needs both values. |
+| `... already exists` | A model with that name is already on disk. Choose another name or confirm replacement. |
+| `dlib could not open one of the image files` | A path in the XML is wrong, or it points at raw photos instead of the prepared images. |
+| `The training process exited without a result` | dlib crashed while reading an image. Check that the prepared images open normally and try again. |
+| `The training split is empty` | Too few images for the chosen training fraction. Add images or raise the fraction. |
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 ## Testing & CI
 
@@ -198,8 +315,8 @@ The following parameters can be configured in the application:
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `landmark1` | Index of the first landmark used to split the wing contour | `3` |
-| `landmark2` | Index of the second landmark used to split the wing contour | `8` |
+| `landmark1` | Index of the first landmark used to split the wing contour | `1` |
+| `landmark2` | Index of the second landmark used to split the wing contour | `7` |
 
 #### Spot Detection Parameters
 
@@ -285,7 +402,7 @@ The application generates the following output files:
 |-------|---------------|----------|
 | **"No scale bar detected"** | Scale bar template doesn't match | Create a new scale bar template image cropped from one of your input images |
 | **Poor background segmentation** | U²-Net model not suited for your images | Train a custom U²-Net model on your image type, or manually edit images [U²-Net](https://github.com/xuebinqin/U-2-Net)|
-| **Incorrect wing cropping** | Landmark prediction is inaccurate | Train a new dlib shape predictor model with manually labeled landmarks from your images [Dlib](http://dlib.net/)|
+| **Incorrect wing cropping** | Landmark prediction is inaccurate | Train a new dlib shape predictor model with manually labeled landmarks from your images (see [Training a Custom Shape Predictor](#training-a-custom-shape-predictor)) |
 | **Spots not detected / over-detected** | `bin_thresh` parameter needs adjustment | Increase `bin_thresh` to detect lighter spots; decrease for darker spots |
 | **Spots not detected / spot cropped in half** | Wing position/orientation issue | Tip of the wing needs to be on left side, remove excessive white space so that the wing is approximately centered horizontally|
 | **Application crashes on start** | Missing dependencies | Ensure all packages in `requirements.txt` are installed correctly |

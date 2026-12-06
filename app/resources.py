@@ -65,6 +65,34 @@ def find_assets(folder: str, max_depth: int = 2) -> dict[str, str]:
     return found
 
 
+TRAINED_MODELS_FOLDER = "trained_models"
+
+
+def trained_models_dir() -> str:
+    """Folder where newly trained shape predictors are stored by default."""
+    return os.path.join(executable_dir(), TRAINED_MODELS_FOLDER)
+
+
+def find_model_files(*folders: str, max_depth: int = 2) -> list[str]:
+    """All .dat shape predictor files found in the given folders, newest names last."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    for folder in dict.fromkeys(os.path.abspath(f) for f in folders if f and os.path.isdir(f)):
+        base_depth = folder.rstrip(os.sep).count(os.sep)
+        for root, dirs, files in os.walk(folder):
+            if root.count(os.sep) - base_depth >= max_depth:
+                dirs[:] = []
+            for name in sorted(files):
+                if not name.lower().endswith(".dat"):
+                    continue
+                path = os.path.abspath(os.path.join(root, name))
+                key = os.path.normcase(path)
+                if key not in seen:
+                    seen.add(key)
+                    paths.append(path)
+    return paths
+
+
 def default_asset_folders() -> list[str]:
     folders = [
         os.path.join(executable_dir(), "assets"),

@@ -211,7 +211,7 @@ def dlib_xml_to_pandas(xml_file: str, parse=False, default_landmarks=24):
     dataset = pd.DataFrame(landmark_list)
     return dataset
 
-def pandas_to_dlib_xml(name_element_text: str, comment_element_text: str, df: pd.DataFrame, out_file: str, landmark_cols: list[tuple[str, str]], image_folder: str = '.', image_ext: str = '.jpg'):
+def pandas_to_dlib_xml(name_element_text: str, comment_element_text: str, df: pd.DataFrame, out_file: str, landmark_cols: list[tuple[str, str]], image_folder: str = '.', image_ext: str = '.jpg', file_col: str | None = None):
     """
     Convert a pandas DataFrame of landmarks to dlib XML format.
     - df: DataFrame with columns ['id', 'landmarkx1', 'landmarky1', ...]
@@ -219,6 +219,8 @@ def pandas_to_dlib_xml(name_element_text: str, comment_element_text: str, df: pd
     - landmark_cols: A list of tuples specifying the column names for x and y coordinates of landmarks.
     - image_folder: folder where images are stored (for file path in XML)
     - image_ext: image file extension (default '.jpg')
+    - file_col: optional column that already contains the full image path. When given,
+      image_folder/image_ext are ignored and the stored path is written unchanged.
     """
     # set up XML structure
     root = ET.Element('dataset')
@@ -246,8 +248,11 @@ def pandas_to_dlib_xml(name_element_text: str, comment_element_text: str, df: pd
         # Get box parameters (assuming they are in the dataframe)
         top, left, width, height = row['top'], row['left'], row['width'], row['height']
 
-        # Compose image file path
-        img_file = os.path.join(image_folder, str(row['id']) + image_ext)
+        # Compose image file path, or keep the path already stored on the row
+        if file_col is not None:
+            img_file = str(row[file_col])
+        else:
+            img_file = os.path.join(image_folder, str(row['id']) + image_ext)
         # if length of lm_xy is not as expected, meaning this row has more or less landmarks, skip this row 
         # if anything is None, skip
         if len(lm_xy) != len(landmark_cols) or np.any(np.isnan(lm_xy)) or pd.isnull(top) or pd.isnull(left) or pd.isnull(width) or pd.isnull(height):
@@ -276,7 +281,7 @@ def pandas_to_dlib_xml(name_element_text: str, comment_element_text: str, df: pd
 
     # Write XML
     xmlstr = minidom.parseString(ET.tostring(root)).toprettyxml(indent="   ")
-    with open(out_file, "w") as f:
+    with open(out_file, "w", encoding="utf-8") as f:
         f.write(xmlstr)
 
 def pandas_split_for_dlib(df: pd.DataFrame, train_frac: float = 0.8, random_seed: int = 42):

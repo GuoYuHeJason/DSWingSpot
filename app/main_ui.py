@@ -11,19 +11,24 @@ from app.detection_worker import STAGE_LOADING, DetectionWorker
 from app.parameters import to_detection_parameters
 from app.resources import (
     APP_NAME, ASSET_FILES, IMAGE_EXTENSIONS, PROJECT_URL,
-    default_asset_folders, find_assets, icon_path,
+    default_asset_folders, find_assets, find_model_files, icon_path, trained_models_dir,
 )
-from app.widgets import Card, ImagePreview, ParameterForm, PathField, StageList, StatusLabel, ThumbnailStrip
+from app.training_page import TrainingPage
+from app.widgets import (
+    Card, ImagePreview, ParameterForm, PathField, StageList, StatusLabel, ThumbnailStrip, page_header,
+)
 from use_case.detection.adapters.detection_controller import DetectionController
 from use_case.detection.adapters.detection_presenter import DetectionSignals
 from use_case.detection.detection_interactor import STAGES
 from use_case.detection.detection_output_data import DetectionOutputData
+from use_case.training.adapters.training_presenter import TrainingSignals
 
 RESULTS_FOLDER_NAME = "DSwingSpot_results"
 RESULTS_CSV = "wing_spot_results.csv"
 RUN_SETTINGS_FILE = "run_settings.json"
 
 PAGE_SETUP, PAGE_PARAMETERS, PAGE_RUN, PAGE_RESULTS = range(4)
+PAGE_TRAIN = 4
 
 
 def list_images(folder: str) -> list[str]:
@@ -43,16 +48,6 @@ def short_path(path: str) -> str:
         return "—"
     parts = os.path.normpath(path).split(os.sep)
     return path if len(parts) <= 3 else os.path.join("…", *parts[-2:])
-
-
-def page_header(title: str) -> QtWidgets.QWidget:
-    widget = QtWidgets.QWidget()
-    layout = QtWidgets.QVBoxLayout(widget)
-    layout.setContentsMargins(0, 0, 0, 6)
-    title_label = QtWidgets.QLabel(title)
-    title_label.setObjectName("pageTitle")
-    layout.addWidget(title_label)
-    return widget
 
 
 def logo_pixmap(height: int) -> QtGui.QPixmap:
@@ -76,10 +71,19 @@ class MainManager(QtWidgets.QMainWindow):
 
     _detect_controller: DetectionController
 
-    def __init__(self, signals: DetectionSignals, settings: Optional[QtCore.QSettings] = None, *args: Any, **kwargs: Any):
+    def __init__(
+        self,
+        signals: DetectionSignals,
+        settings: Optional[QtCore.QSettings] = None,
+        training_signals: Optional[TrainingSignals] = None,
+        *args: Any,
+        **kwargs: Any,
+    ):
         super().__init__(*args, **kwargs)
         self._signals = signals
+        self._training_signals = training_signals
         self._settings = settings if settings is not None else QtCore.QSettings(APP_NAME, APP_NAME)
+        self._training_busy = False
         self._worker: Optional[DetectionWorker] = None
         self._run_started = 0.0
         self._run_output_path = ""
@@ -102,6 +106,100 @@ class MainManager(QtWidgets.QMainWindow):
     def set_detection_controller(self, controller: DetectionController) -> None:
         self._detect_controller = controller
 
+    def set_training_controller(self, controller) -> None:
+        self.training_page.set_controller(controller)
+
+    def _build_training_page(self) -> QtWidgets.QWidget:
+        self.training_page = TrainingPage(self._training_signals, self._settings)
+        self.training_page.set_prepare_context(self._training_prepare_context)
+        self.training_page.set_detection_busy(lambda: self._worker is not None)
+        return self.training_page
+
+    def _training_prepare_context(self) -> dict:
+        values = self.parameter_form.values()
+        return {
+            "scale_bar_template": self.asset_fields["scale_bar_template"].path(),
+            "bg_removal_model": self.asset_fields["bg_removal_model"].path(),
+            "bar_length": values.get("bar_length", 500),
+            "target_scale": values.get("target_scale", 1),
+        }
+
+    def _on_training_busy_changed(self, busy: bool) -> None:
+        self._training_busy = busy
+        self._update_run_controls()
+
+    def _refresh_model_list(self) -> None:
+        current = self.asset_fields["shape_predictor"].path()
+        folders = [trained_models_dir(), *default_asset_folders()]
+        if current:
+            folders.append(os.path.dirname(current))
+        paths = find_model_files(*folders)
+        if current and os.path.normcase(current) not in {os.path.normcase(path) for path in paths}:
+            paths.append(current)
+
+        self.model_selector.blockSignals(True)
+        self.model_selector.clear()
+        self.model_selector.addItem("Choose a trained model…", "")
+        for path in paths:
+            self.model_selector.addItem(os.path.basename(path), path)
+            self.model_selector.setItemData(self.model_selector.count() - 1, path, QtCore.Qt.ToolTipRole)
+        selected = 0
+        for index in range(self.model_selector.count()):
+            data = self.model_selector.itemData(index) or ""
+            if current and os.path.normcase(data) == os.path.normcase(current):
+                selected = index
+                break
+        self.model_selector.setCurrentIndex(selected)
+        self.model_selector.blockSignals(False)
+
+    def _on_model_selected(self, index: int) -> None:
+        path = self.model_selector.itemData(index)
+        if path:
+            self.asset_fields["shape_predictor"].set_path(path)
+
+    def _use_trained_model(self, model_path: str, apply_now: bool) -> None:
+        if apply_now:
+            self.asset_fields["shape_predictor"].set_path(model_path)
+            self._settings.setValue("assets/shape_predictor", model_path)
+            self._validate()
+            self.status_label.setText(f"Shape predictor switched to {os.path.basename(model_path)}")
+        self._refresh_model_list()
+
+        part_count = self._model_part_count(model_path)
+        if not part_count:
+            return
+        values = self.parameter_form.values()
+        invalid = [
+            (name, int(values[name]))
+            for name in ("landmark1", "landmark2")
+            if name in values and int(values[name]) >= part_count
+        ]
+        if not invalid:
+            return
+        details = ", ".join(f"{name} = {index}" for name, index in invalid)
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            "Landmark indices do not match this model",
+            f"This model has {part_count} landmarks (indices 0-{part_count - 1}), "
+            f"but the parameters use {details}.\n\n"
+            "Detection would measure the wrong points. Open Parameters to update the landmark indices?",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.Yes,
+        )
+        if answer == QtWidgets.QMessageBox.Yes:
+            self._go_to(PAGE_PARAMETERS)
+
+    @staticmethod
+    def _model_part_count(model_path: str) -> Optional[int]:
+        metadata_path = os.path.splitext(model_path)[0] + ".json"
+        if not os.path.isfile(metadata_path):
+            return None
+        try:
+            with open(metadata_path, "r", encoding="utf-8") as file:
+                return int(json.load(file).get("part_count", 0)) or None
+        except (OSError, ValueError, TypeError):
+            return None
+
     # ------------------------------------------------------------------ layout
 
     def _build_ui(self) -> None:
@@ -117,6 +215,7 @@ class MainManager(QtWidgets.QMainWindow):
         self.pages.addWidget(self._build_parameters_page())
         self.pages.addWidget(self._build_run_page())
         self.pages.addWidget(self._build_results_page())
+        self.pages.addWidget(self._build_training_page())
         root.addWidget(self.pages, 1)
         self.setCentralWidget(central)
 
@@ -144,7 +243,7 @@ class MainManager(QtWidgets.QMainWindow):
         self.nav_group = QtWidgets.QButtonGroup(self)
         self.nav_group.setExclusive(True)
         self.nav_buttons: list[QtWidgets.QPushButton] = []
-        self.nav_labels = ["Images & models", "Parameters", "Run detection", "Results"]
+        self.nav_labels = ["Images & models", "Parameters", "Run detection", "Results", "Train model"]
         self._nav_done = [False] * len(self.nav_labels)
         for index, text in enumerate(self.nav_labels):
             # "&&" shows a literal ampersand instead of a keyboard mnemonic
@@ -214,6 +313,13 @@ class MainManager(QtWidgets.QMainWindow):
         self.find_assets_button = QtWidgets.QPushButton("Load from folder…")
         self.find_assets_button.setToolTip("Pick the extracted assets folder to fill in all model files at once.")
         models_card.header_actions.addWidget(self.find_assets_button)
+        self.model_selector = QtWidgets.QComboBox()
+        self.model_selector.setMinimumWidth(240)
+        self.model_selector.setToolTip(
+            "Shape predictors found in the assets folder and in the trained_models folder. "
+            "Selecting one switches the model; every model stays on disk."
+        )
+        models_card.header_actions.addWidget(self.model_selector)
 
         self.asset_fields: dict[str, PathField] = {}
         tooltips = {
@@ -422,6 +528,10 @@ class MainManager(QtWidgets.QMainWindow):
         quit_action.setMenuRole(QtWidgets.QAction.QuitRole)
         quit_action.triggered.connect(self.close)
 
+        tools_menu = self.menuBar().addMenu("&Tools")
+        train_action = tools_menu.addAction("Train shape predictor…")
+        train_action.triggered.connect(lambda: self._go_to(PAGE_TRAIN))
+
         help_menu = self.menuBar().addMenu("&Help")
         help_menu.addAction("User guide").triggered.connect(
             lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl(f"{PROJECT_URL}#usage"))
@@ -439,6 +549,9 @@ class MainManager(QtWidgets.QMainWindow):
         for field in self.asset_fields.values():
             field.changed.connect(lambda _: self._validate())
         self.find_assets_button.clicked.connect(self._choose_assets_folder)
+        self.model_selector.activated.connect(self._on_model_selected)
+        self.training_page.busyChanged.connect(self._on_training_busy_changed)
+        self.training_page.modelTrained.connect(self._use_trained_model)
 
         self.parameter_form.changed.connect(self._on_parameters_changed)
         self.load_preset_button.clicked.connect(self._load_preset)
@@ -664,15 +777,17 @@ class MainManager(QtWidgets.QMainWindow):
         running = self._worker is not None
         if running:
             self.run_issues.set_status("", "")
+        elif self._training_busy:
+            self.run_issues.set_status("warn", "A shape predictor is being trained. Wait for it to finish.")
         elif self._setup_errors:
             self.run_issues.set_status("error", "Before starting: " + "; ".join(self._setup_errors) + ".")
         else:
             self.run_issues.set_status("ok", "Ready to start")
-        self.start_button.setEnabled(not running and not self._setup_errors)
+        self.start_button.setEnabled(not running and not self._setup_errors and not self._training_busy)
         self.cancel_button.setEnabled(running)
 
     def _set_inputs_locked(self, locked: bool) -> None:
-        for index in (PAGE_SETUP, PAGE_PARAMETERS):
+        for index in (PAGE_SETUP, PAGE_PARAMETERS, PAGE_TRAIN):
             page = self.pages.widget(index)
             for child in page.findChildren(QtWidgets.QScrollArea):
                 child.widget().setEnabled(not locked)
@@ -680,7 +795,7 @@ class MainManager(QtWidgets.QMainWindow):
 
     def start_detection(self) -> None:
         self._validate()
-        if self._setup_errors or self._worker is not None:
+        if self._setup_errors or self._worker is not None or self._training_busy:
             return
         input_path = self.input_field.path()
         output_path = self.output_path()
@@ -940,6 +1055,7 @@ class MainManager(QtWidgets.QMainWindow):
                 for key, path in find_assets(folder).items():
                     if not self.asset_fields[key].path():
                         self.asset_fields[key].set_path(path)
+        self._refresh_model_list()
 
         self.input_field.set_path(str(self._settings.value("paths/input", "")))
         self.output_field.set_path(str(self._settings.value("paths/output", "")))
@@ -959,6 +1075,8 @@ class MainManager(QtWidgets.QMainWindow):
         self._settings.setValue("paths/input", self.input_field.path())
         self._settings.setValue("paths/output", self.output_field.path())
         self._settings.setValue("parameters", json.dumps(self.parameter_form.values()))
+        if hasattr(self, "training_page"):
+            self.training_page.save_settings()
 
     def _show_about(self) -> None:
         QtWidgets.QMessageBox.about(
@@ -971,6 +1089,17 @@ class MainManager(QtWidgets.QMainWindow):
         )
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if self._training_busy:
+            answer = QtWidgets.QMessageBox.question(
+                self, "Training is running",
+                "Preparing images or training a shape predictor is still running. Cancel it and quit?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No,
+            )
+            if answer != QtWidgets.QMessageBox.Yes:
+                event.ignore()
+                return
+        if hasattr(self, "training_page"):
+            self.training_page.shutdown()
         if self._worker is not None:
             answer = QtWidgets.QMessageBox.question(
                 self, "Detection is running",
